@@ -12,7 +12,10 @@ import pandas as pd
 from great_tables import GT, loc, style
 
 import definitions.layout_styles as styles
-from definitions.backend_results import has_groups, model_summaries
+from definitions.backend_results import (
+    FIT_MAP_LABELS, cluster_method, has_groups, model_summaries, models_kind,
+    summary_results,
+)
 from definitions.config import CONFIG
 from definitions.pages.common import nav_title
 
@@ -144,12 +147,70 @@ def _file_label(meas, hemi):
 
 
 def _scale_line(summary):
-    """How big the mesh was, and how many observations went into it."""
+    """How big the mesh was, and how much went into it."""
     # Only what every map in this model shares: n_vertices_effective differs
     # per measure and hemisphere, so one of them cannot speak for the rest.
     # <b>, not markdown's '**': this block is handed over as HTML
-    return (f'<b>{_fmt(summary.get("n_vertices"))}</b> vertices · '
-            f'<b>{_fmt(summary.get("n_observations"))}</b> observations')
+    parts = [f'<b>{_fmt(summary.get("n_vertices"))}</b> vertices']
+
+    # A meta-analysis never saw the observations, only the studies; every other
+    # pipeline reports the observations it fitted
+    if summary.get('n_studies') is not None:
+        parts.append(f'<b>{_fmt(summary["n_studies"])}</b> studies')
+    else:
+        parts.append(f'<b>{_fmt(summary.get("n_observations"))}</b> '
+                     f'observations')
+
+    # A federated run is the one case where the observations came from more
+    # than one place, and how many sites is the first thing to ask of it
+    if summary.get('n_sites') is not None:
+        parts.append(f'<b>{_fmt(summary["n_sites"])}</b> sites')
+
+    return ' · '.join(parts)
+
+
+def _model_badge(summaries):
+    """
+    Which run_vw_* function produced this model, as a pill by its name.
+
+    Sits on the fold's own line, so it shows while the model is closed: with
+    several pipelines able to fit the same formula, which one ran is part of
+    identifying a model rather than a detail inside it.
+    """
+    kind = models_kind(summaries)
+    if kind is None:
+        return ''
+
+    tag, description = kind
+
+    return (f'<span style="{styles.MODEL_BADGE}" title="{description}">'
+            f'{tag}</span>')
+
+
+def _separated(part):
+    """Hang one more item off the scale line, or nothing if there is none."""
+    return f' · {part}' if part else ''
+
+
+def _correction_badge(summaries):
+    """
+    How the clusters in this fold were counted, as a pill of its own.
+
+    Inside the fold rather than on its line: unlike the model kind, this says
+    nothing about what was fitted, only about which of the cluster-wise
+    corrections the counts below come from -- and a run can apply more than
+    one. Empty where the summary names none, which is what verywise 1.3.8 and
+    older, and any run with no cluster-wise correction, leave behind.
+    """
+    method = cluster_method(summaries)
+    if method is None:
+        return ''
+
+    description = styles.CLUSTER_METHOD_DESCRIPTIONS.get(
+        method, f'cluster-wise correction: {method}')
+
+    return (f'<span style="{styles.CORRECTION_BADGE}" '
+            f'title="{description}">{method}</span> clusters')
 
 
 def _measure_columns(keys):
@@ -245,7 +306,7 @@ def _cluster_table(summaries, keys):
     # and append anything only later files mention
     terms = []
     for key in keys:
-        results = summaries[key].get('results') or {}
+        _method, results = summary_results(summaries[key])
         for term, result in results.items():
             # Without cluster correction a term is summarised by its
             # coefficients alone, and there is no cluster table to draw
@@ -259,7 +320,7 @@ def _cluster_table(summaries, keys):
 
     frame = {'label': terms}
     for key in keys:
-        results = summaries[key].get('results') or {}
+        _method, results = summary_results(summaries[key])
         n_vertices = summaries[key].get('n_vertices')
 
         column = []
@@ -283,33 +344,89 @@ def _cluster_table(summaries, keys):
                     as_html=True, bold_stub=True)
 
 
+# Each run_vw_* function summarises the fit differently: run_vw_lm() reports
+# R², an adjusted R² and the residual SD, run_vw_lmm() a conditional and a
+# marginal R² with one ICC per grouping factor, run_vw_fastlmm() a variance
+# ratio and the two variances. So the rows are taken from whatever the file
+# holds rather than from a list kept here -- this order is only a preference,
+# and anything unrecognised still gets a row, after these.
+FIT_ROW_ORDER = ('AIC', 'R²', 'Adjusted R²', 'Conditional R²', 'Marginal R²',
+                 'Variance ratio λ', 'ICC', 'Residual SD',
+                 'Residual variance σ²', 'Random intercept variance τ²')
+
+# Decimals per row, for the few that 2 does not suit
+FIT_ROW_DIGITS = {'AIC': 0,
+                  'Residual SD': 3,
+                  'Residual variance σ²': 4,
+                  'Random intercept variance τ²': 4}
+
+
+def _fit_medians(summary):
+    """
+    {label: median across vertices} for one summary's model fit.
+
+    The ICCs are spelled out one row per grouping factor. run_vw_fastlmm()
+    keys its statistics by file suffix rather than by label, so a key that is
+    one of those is translated; anything else is already a label and is kept
+    as it is. Entries that are not a median -- the singular fit count, say --
+    are left to the caller.
+    """
+    medians = {}
+
+    for key, value in (summary.get('model_fit') or {}).items():
+        label = FIT_MAP_LABELS.get(key, key)
+
+        if not isinstance(value, dict):
+            continue
+
+        if 'median' in value:
+            medians[label] = value['median']
+
+        elif label == 'ICC':
+            # One ICC per grouping factor: {'idc': {...}, 'site': {...}}
+            for factor, stats in value.items():
+                if isinstance(stats, dict) and 'median' in stats:
+                    medians[f'ICC {factor}'] = stats['median']
+
+    return medians
+
+
+def _fit_labels(medians):
+    """Every row to draw, in FIT_ROW_ORDER and then in the order files list."""
+    seen = []
+    for by_label in medians.values():
+        for label in by_label:
+            if label not in seen:
+                seen.append(label)
+
+    rank = {label: position for position, label in enumerate(FIT_ROW_ORDER)}
+
+    def sort_key(label):
+        # The per-factor ICC rows sort together, where the ICC block belongs
+        base = 'ICC' if label.startswith('ICC ') else label
+
+        return rank.get(base, len(FIT_ROW_ORDER)), seen.index(label)
+
+    return sorted(seen, key=sort_key)
+
+
 def _fit_rows(summaries, keys):
     """[(label, [value per key])] for the statistics that are present."""
     def fit(key):
         return summaries[key].get('model_fit') or {}
 
+    medians = {key: _fit_medians(summaries[key]) for key in keys}
+
     rows = []
 
-    for name in ('AIC', 'Conditional R²', 'Marginal R²'):
-        digits = 2 if 'R²' in name else 0
-        values = [(fit(key).get(name) or {}).get('median') for key in keys]
-        if any(v is not None for v in values):
-            rows.append((name, [_fmt(v, digits) for v in values]))
-
-    # Grouping factors vary by model, so take them from the files themselves
-    icc_names = []
-    for key in keys:
-        for name in (fit(key).get('ICC') or {}):
-            if name not in icc_names:
-                icc_names.append(name)
-
-    for name in icc_names:
-        values = [((fit(key).get('ICC') or {}).get(name) or {}).get('median')
-                  for key in keys]
-        rows.append((f'ICC {name}', [_fmt(v, 2) for v in values]))
+    for label in _fit_labels(medians):
+        digits = FIT_ROW_DIGITS.get(label, 2)
+        rows.append((label, [_fmt(medians[key].get(label), digits)
+                             for key in keys]))
 
     # As a share of the vertices: the raw count means little without knowing
-    # how many models were fitted
+    # how many models were fitted. Only run_vw_lmm() fits one model per vertex
+    # and so can report this; the other pipelines write no such row.
     singular = [(fit(key).get('Singular fits') or {}).get('percent')
                 for key in keys]
     def share(count, percent):
@@ -361,14 +478,27 @@ def _is_low_res(summary):
     return bool(n_vertices) and n_vertices < FULL_MESH
 
 
-def _low_res_note(summary):
-    """Say so, in the fold's own line, so it shows while the model is closed."""
+def _low_res_badge(summary):
+    """Flag a model fitted on a coarser mesh than fsaverage."""
     if not _is_low_res(summary):
         return ''
 
-    return (f'<span style="{styles.LOW_RES_NOTE}" '
+    return (f'<span style="{styles.LOW_RES_BADGE}" '
             f'title="fitted on {summary["n_vertices"]:,} vertices, not the '
             f'full {FULL_MESH:,}">*low-res</span>')
+
+
+def _fold_badges(summaries, first):
+    """
+    The badges at the right of the fold's line, in reading order.
+
+    Floated as one group rather than one by one: floats stack right to left,
+    so floating each would reverse them, and a group also keeps them together
+    when the formula beside them is long.
+    """
+    badges = _low_res_badge(first) + _model_badge(summaries)
+
+    return f'<span style="{styles.FOLD_BADGES}">{badges}</span>' if badges else ''
 
 
 def summary_block(model_name, summaries, open_=False):
@@ -383,10 +513,13 @@ def summary_block(model_name, summaries, open_=False):
 
     return (f'<details{" open" if open_ else ""} '
             f'style="{styles.summary_details(_is_low_res(first))}">'
-            f'<summary><b>{model_name}</b>&emsp;<code>{formula}</code>'
-            f'{_low_res_note(first)}</summary>'
+            # The badges come first in the source, so that a long formula
+            # wraps beside them instead of pushing them onto another line
+            f'<summary>{_fold_badges(summaries, first)}'
+            f'<b>{model_name}</b>&emsp;<code>{formula}</code></summary>'
             f'<div style="{styles.SUMMARY_BODY}">'
-            f'<div style="margin-top: 6px">{_scale_line(first)}</div>'
+            f'<div style="margin-top: 6px">{_scale_line(first)}'
+            f'{_separated(_correction_badge(summaries))}</div>'
             f'<div style="{styles.SUMMARY_TABLE_ROW}">'
             f'<div>{_cluster_table(summaries, keys)}</div>'
             f'<div>{_fit_table(summaries, keys)}</div>'

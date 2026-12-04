@@ -3,8 +3,9 @@ import numpy as np
 from shiny import Inputs, Outputs, Session, module, reactive, render, req, ui
 
 import definitions.layout_styles as styles
-from definitions.backend_results import extract_results
-from definitions.backend_results import is_fit_map
+from definitions.backend_results import (
+    cluster_source_method, extract_results, is_cluster_source, is_fit_map,
+)
 from definitions.pages.common import (
     available_displays, available_resolutions, button_column, default_display,
     default_resolution, display_args, display_output, figure_outputs,
@@ -156,7 +157,7 @@ def update_single_result(input: Inputs, output: Outputs, session: Session,
         betas = (f'Mean beta value [range] = **{mean_beta:.2f}** '
                  f'[{min_beta:.2f}; {max_beta:.2f}]')
 
-        if mask_source != 'cws':
+        if not is_cluster_source(mask_source):
             # Nothing was clustered, so count the vertices that are shown
             # instead: the share of the surface this view puts on screen
             shown = sum(int(result.mask[hemi].sum()) for hemi in ('left', 'right'))
@@ -170,12 +171,20 @@ def update_single_result(input: Inputs, output: Outputs, session: Session,
         l_nc = result.n_clusters['left']
         r_nc = result.n_clusters['right']
 
+        # Say which correction these clusters came from: a run can be corrected
+        # several ways at once, and the counts differ between them
+        method = cluster_source_method(mask_source)
+        correction = (f' by {styles.CLUSTER_METHOD_LABELS.get(method, method)}'
+                      if method else '')
+
         if result.is_empty:
             return ui.markdown(
-                '**0** clusters identified (in the left or the right hemisphere).')
+                f'**0** clusters identified{correction} '
+                f'(in the left or the right hemisphere).')
 
         return ui.markdown(
-            f'**{l_nc + r_nc}** clusters identified ({l_nc} in the left and {r_nc} in the right hemisphere).<br />'
+            f'**{l_nc + r_nc}** clusters identified{correction} '
+            f'({l_nc} in the left and {r_nc} in the right hemisphere).<br />'
             f'{betas}')
 
     figure_outputs(plot_args, brain_settings)

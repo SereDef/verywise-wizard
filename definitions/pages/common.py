@@ -13,8 +13,8 @@ from shinywidgets import output_widget, render_plotly
 import definitions.layout_styles as styles
 from definitions import plotting as vwp
 from definitions.backend_results import (
-    FIT_MAP_LABELS, available_masks, cluster_stats, detect_fit_maps,
-    is_fit_map, model_resolution,
+    CLUSTER_MAP_PATTERNS, FIT_MAP_LABELS, available_masks, cluster_source,
+    cluster_stats, icc_factors, is_fit_map, model_resolution,
 )
 from definitions.config import CONFIG, UPSTREAM_NAME, UPSTREAM_REPO
 from definitions.plotting.atlas import region_names
@@ -31,12 +31,12 @@ def map_label(all_results, which_model, which_meas, which_term):
 
     if str(which_term).startswith('icc'):
         # The selector can say 'idc' under a 'Random effects (ICC)' heading,
-        # but a colourbar has no heading to lean on
-        random_effects, _fit = detect_fit_maps(all_results, which_model,
-                                               which_meas)
-        factor = random_effects.get(str(which_term))
+        # but a colourbar has no heading to lean on. Where the summary does not
+        # name the grouping factor there is nothing to put in the brackets.
+        factor = icc_factors(all_results, which_model,
+                             which_meas).get(str(which_term))
 
-        return f'ICC ({factor})' if factor else str(which_term).upper()
+        return f'ICC ({factor})' if factor else 'ICC'
 
     return FIT_MAP_LABELS.get(str(which_term), str(which_term).upper())
 
@@ -49,7 +49,7 @@ def display_args(result, which_output, label=None):
 
     `label` titles the colourbar, for the maps that are not beta values.
     """
-    if which_output == 'clusters':
+    if styles.is_cluster_output(which_output):
         return dict(lh=result.clusters['left'].astype(float),
                     rh=result.clusters['right'].astype(float),
                     lh_mask=result.mask['left'],
@@ -137,7 +137,8 @@ def available_displays(all_results, which_model, which_meas, which_term=None):
 
     A fit map (AIC, ICC, R²) is a single quantity per vertex with no
     threshold to apply, so it offers only the unthresholded view; everything
-    else offers whatever mask files the model has.
+    else offers whatever mask files the model has -- one pair of options per
+    cluster-wise correction it was run through.
     """
     if which_term is not None and is_fit_map(which_term):
         return {'map_all'}
@@ -150,11 +151,15 @@ def available_displays(all_results, which_model, which_meas, which_term=None):
 
 def default_display(available):
     """
-    What to open on: the cluster-corrected view where there is one, then the
+    What to open on: the cluster-corrected view where there is one -- the
+    first correction verywise lists, where a run applied several -- then the
     uncorrected and FDR thresholds, and only then the unthresholded map.
     """
-    for key in ('map_all', 'betas_cws', 'betas_p05', 'betas_fdr05',
-                'betas_all'):
+    cluster_first = [f'betas_{cluster_source(method)}'
+                     for method in CLUSTER_MAP_PATTERNS]
+
+    for key in ['map_all', *cluster_first, 'betas_p05', 'betas_fdr05',
+                'betas_all']:
         if key in available:
             return key
 
@@ -280,6 +285,33 @@ def resolution_output(id_, available, selected):
         {key for key in styles.RESOLUTION_NAMES if key not in available})
 
 
+def _cluster_option_pairs():
+    """[(betas key, clusters key)] per cluster-wise correction, in order."""
+    return [(f'betas_{cluster_source(method)}', f'clusters_{method}')
+            for method in CLUSTER_MAP_PATTERNS]
+
+
+def shown_outputs(available):
+    """
+    Which Display options to list, in OUTPUT_NAMES order.
+
+    The thresholds are all listed whether or not the model has them, so it
+    stays clear what the analysis did not produce. The cluster-wise
+    corrections are not: verywise can apply three, and listing all of them
+    would leave four greyed-out entries on the ordinary run that applied one.
+    So only the corrections this model actually holds are listed -- and where
+    it holds none, the default one alone, greyed, to say that no cluster-wise
+    correction ran.
+    """
+    pairs = _cluster_option_pairs()
+    cluster_keys = [key for pair in pairs for key in pair]
+
+    keep = {key for key in cluster_keys if key in available} or set(pairs[0])
+
+    return [key for key in styles.OUTPUT_NAMES
+            if key not in cluster_keys or key in keep]
+
+
 def display_output(id_, available, selected):
     """
     The Display control for one choice of map.
@@ -293,7 +325,7 @@ def display_output(id_, available, selected):
     locked = available == {'map_all'}
 
     shown = ([key for key in styles.OUTPUT_NAMES if key in available] if locked
-             else [key for key in styles.OUTPUT_NAMES if key != 'map_all'])
+             else [key for key in shown_outputs(available) if key != 'map_all'])
 
     control = ui.input_selectize(
         id=id_, label='Display',

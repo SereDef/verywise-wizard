@@ -16,14 +16,6 @@ here = Path(__file__).parent
 # your own names its folder in wizard_config.toml instead of here, and then
 # skips the welcome page altogether -- see README, "Make your own wizard".
 start_folder = './verywise_example_results'
-# Lorenza (QDECR)
-# start_folder = './qdecr_example_results'
-# start_folder = '/Users/Serena/Desktop/PA-brain-project/results'
-# start_folder = 'https://github.com/SereDef/PA-brain-project/tree/main/results'
-
-# Annet (verywise)
-# start_folder = 'https://github.com/SereDef/vw_testing/tree/main/results/'
-# start_folder = '/Users/Serena/Desktop/annet/longi-ADHD-brain/results'
 
 # The brand colours now live in layout_styles (styles.VWW_BLUE and friends)
 # ======================================================================================================================

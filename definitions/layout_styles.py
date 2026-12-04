@@ -1,4 +1,10 @@
 
+# Which cluster-wise corrections exist, and how their maps are named, is the
+# backend's business: the display options below are built from it so that the
+# two can never list different methods. backend_results imports nothing from
+# here, so this direction is the acyclic one.
+from definitions.backend_results import CLUSTER_MAP_PATTERNS, cluster_source
+
 PAGE_PADDING = 'padding-top: 50px; padding-right: 50px; padding-bottom: 50px; padding-left: 50px'
 PAGE_GAP = '20px'
 
@@ -217,9 +223,44 @@ RESOLUTION_NAMES = {'fsaverage4': 'Very low (2.5k nodes)',
 # What to draw, and what each option needs. The ones whose files a model does
 # not have are shown greyed out rather than hidden, so it stays clear what the
 # analysis did and did not produce. See DISPLAY_MASKS for what backs each one.
+#
+# One verywise run can apply several cluster-wise corrections at once, writing
+# one cluster map per method, so each gets its own pair of options -- betas
+# within its clusters, and the clusters themselves. The method is named even
+# when only one ran: which correction a map came from is not something to leave
+# to inference. Which methods exist is the backend's to say, so the list comes
+# from there rather than being repeated here.
+CLUSTER_METHOD_LABELS = {'mcz': 'MCZ', 'rft': 'RFT', 'tfce': 'TFCE'}
+
+# Spelled out where there is room for it, as a tooltip
+CLUSTER_METHOD_DESCRIPTIONS = {
+    'mcz': 'cluster-wise correction by Monte Carlo simulation',
+    'rft': 'cluster-wise correction by Gaussian random field theory',
+    'tfce': 'threshold-free cluster enhancement',
+}
+
+
+def _cluster_outputs():
+    """The display options for the cluster-wise corrections, in method order."""
+    names, masks = {}, {}
+
+    for method in CLUSTER_MAP_PATTERNS:
+        label = CLUSTER_METHOD_LABELS.get(method, method.upper())
+        source = cluster_source(method)
+
+        names[f'betas_{source}'] = f'Betas (CWS, {label})'
+        names[f'clusters_{method}'] = f'Clusters ({label})'
+
+        masks[f'betas_{source}'] = (source, None)
+        masks[f'clusters_{method}'] = (source, None)
+
+    return names, masks
+
+
+_CLUSTER_NAMES, _CLUSTER_MASKS = _cluster_outputs()
+
 OUTPUT_NAMES = {'map_all': 'Values (all)',
-                'betas_cws': 'Betas (CWS)',
-                'clusters': 'Clusters',
+                **_CLUSTER_NAMES,
                 'betas_all': 'Betas (all)',
                 'betas_p05': 'Betas (p < 0.05)',
                 'betas_p01': 'Betas (p < 0.01)',
@@ -232,13 +273,23 @@ LOCKED_INPUT = 'opacity: 0.6; pointer-events: none'
 # display option -> (mask source, threshold). A source of None shows every
 # vertex that was fitted, and needs nothing but the coefficient map.
 DISPLAY_MASKS = {'map_all': (None, None),
-                 'betas_cws': ('cws', None),
-                 'clusters': ('cws', None),
+                 **_CLUSTER_MASKS,
                  'betas_all': (None, None),
                  'betas_p05': ('p', 0.05),
                  'betas_p01': ('p', 0.01),
                  'betas_fdr05': ('fdr', 0.05),
                  'betas_fdr01': ('fdr', 0.01)}
+
+# The options that draw cluster ids rather than values, so a page can ask
+# what a display setting *is* without matching its name by hand
+CLUSTER_OUTPUTS = frozenset(f'clusters_{method}'
+                            for method in CLUSTER_MAP_PATTERNS)
+
+
+def is_cluster_output(which_output):
+    """Whether a display option draws the clusters themselves."""
+    return which_output in CLUSTER_OUTPUTS
+
 
 COMPARE_MODES = {'difference': 'Difference (A − B)',
                  'overlap': 'Cluster overlap'}
@@ -250,9 +301,33 @@ DOWNLOAD_FORMATS = {'png': 'PNG', 'html': 'HTML'}
 
 BETA_LABEL = 'Observed β values'
 
-# Flagged on a model fitted to a coarser mesh, in the fold's own summary line
-# so that it is visible while the model is collapsed
-LOW_RES_NOTE = f'float: right; font-weight: bold; color: {VW_COLOR_PALETTE["dark-red"]}'
+# --- The badges on a model's summary fold -------------------------------------
+# All the same pill; only the colours tell them apart.
+_BADGE = ('display: inline-block; padding: 1px 7px; border-radius: 10px; '
+          'font-size: 11px; font-family: monospace; letter-spacing: 0.3px')
+
+# Which run_vw_* function a set of results came from. The formula no longer
+# tells them apart, since the same one can be fitted per vertex, in closed
+# form, or across sites -- so this is part of naming a model, and sits on the
+# fold's own line where it shows while the model is collapsed.
+MODEL_BADGE = (f'{_BADGE}; font-weight: bold; '
+               f'color: white; background-color: {VWW_BLUE}')
+
+# Flagged on a model fitted to a coarser mesh than fsaverage, beside the model
+# badge. Pink, as the fold's own border is when it applies.
+LOW_RES_BADGE = (f'{_BADGE}; font-weight: bold; '
+                 f'color: {VW_COLOR_PALETTE["dark-red"]}; '
+                 f'background-color: {VWW_PINK}')
+
+# The correction the cluster counts came from, inside the open fold. A lighter
+# pill than the two above: it qualifies a number rather than naming the model.
+CORRECTION_BADGE = (f'{_BADGE}; color: {VW_COLOR_PALETTE["deep-blue"]}; '
+                    f'background-color: {VW_COLOR_PALETTE["light-blue"]}')
+
+# The badges are floated right as one group, so they keep their order left to
+# right however many of them there are
+FOLD_BADGES = ('float: right; display: inline-flex; gap: 6px; '
+               'align-items: center')
 
 # One colour per overlap code: 1 = first map only, 2 = second map only, 3 = both
 OVLP_COLORS = ['#333399',                     # blue

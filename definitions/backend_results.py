@@ -8,11 +8,16 @@ Pipeline
 resolve_resdir      : local path or (public) GitHub folder URL -> local directory
 detect_models       : walk the directory -> {group: DataFrame(group, model, hemi, meas)}
 detect_terms        : read stack_names.txt -> {stack_number: stack_name}
+summary_results     : one model.summary.yml's per-term results, whichever
+                      shape the verywise version that wrote it used
+detect_fit_maps     : which per-vertex fit statistics a model wrote
 extract_results     : read the .mgh maps for one model/term/measure -> VWResult
 cluster_stats       : per-cluster size and beta summaries -> DataFrame
 compute_overlap     : combine two VWResults -> (info, overlap maps)
 """
 
+import fnmatch
+import glob
 import os
 import re
 import shutil
@@ -130,7 +135,9 @@ def parse_directory_structure(resdir):
 # each term produced. QDECR writes none, and neither did older verywise runs,
 # so everything built on these has to cope with their absence.
 
-SUMMARY_SUFFIX = '.model.summary.yml'
+# run_vw_meta() names its summary differently from every other pipeline, so
+# both suffixes are looked for. What is inside is the same shape either way.
+SUMMARY_SUFFIXES = ('.model.summary.yml', '.meta.summary.yml')
 
 
 @lru_cache(maxsize=256)
@@ -161,7 +168,7 @@ def find_model_summaries(resdir, results_format):
 
     for root, _, filenames in os.walk(resdir):
         for name in sorted(filenames):
-            if not name.endswith(SUMMARY_SUFFIX):
+            if not name.endswith(SUMMARY_SUFFIXES):
                 continue
 
             summary = read_model_summary(os.path.join(root, name))
@@ -182,6 +189,164 @@ def model_summaries(all_results, which_model):
     return all_results.get('summaries', {}).get(which_model, {})
 
 
+# Up to verywise 1.3.8 the per-term results sat directly under `results`. From
+# 1.3.9 a run that applied a cluster-wise correction nests them under the
+# method that produced them -- 'mcz' (Monte Carlo) or 'rft' (random field
+# theory) -- so that two corrections can be reported side by side. A run with
+# no cluster-wise correction still reports the terms directly, since there is
+# no method to attribute them to, and those terms carry coefficient summaries
+# but no cluster counts.
+#
+# TFCE is listed here too, even though it is not one of the corrections
+# `results` is keyed by: it reports its clusters in a section of its own, in
+# the same per-term shape, so `summary_results` can read it as one more method.
+CLUSTER_METHODS = ('mcz', 'rft', 'tfce')
+
+
+def applied_corrections(summary):
+    """
+    What `multiple_testing_correction` says actually ran, always as a list.
+
+    verywise records what it applied rather than what was asked for, so this
+    is also where a Monte Carlo request that fell back to random field theory
+    shows up. Written by yaml as a bare string when only one ran.
+    """
+    applied = (summary or {}).get('multiple_testing_correction')
+
+    if isinstance(applied, str):
+        return [applied] if applied else []
+
+    return list(applied or [])
+
+
+def summary_results(summary):
+    """
+    One summary's per-term results, whichever shape they were written in.
+
+    Returns (method, {term: result}), where `method` names the cluster-wise
+    correction the cluster counts belong to, or None where the terms were
+    summarised without one.
+    """
+    summary = summary or {}
+    results = summary.get('results') or {}
+
+    by_method = {method: terms for method, terms in results.items()
+                 if method in CLUSTER_METHODS and isinstance(terms, dict)}
+
+    # TFCE's own section, which reports the same thing per term
+    tfce = summary.get('tfce_results')
+    if isinstance(tfce, dict) and tfce:
+        by_method.setdefault('tfce', tfce)
+
+    if not by_method:
+        # verywise 1.3.8 or older, or a run with no cluster-wise correction at
+        # all: the terms sit directly under `results`, carrying coefficient
+        # summaries but no cluster counts
+        return None, results
+
+    # Where several corrections ran, the one the summary lists first is the one
+    # the app describes -- and the one whose cluster map `result_paths` picks
+    # up for a bare 'cws', since MASK_PATTERNS tries them in the same order.
+    preferred = ([m for m in applied_corrections(summary) if m in by_method]
+                 + [m for m in CLUSTER_METHODS if m in by_method])
+
+    return preferred[0], by_method[preferred[0]]
+
+
+# What each badge stands for, spelled out as a tooltip
+MODEL_KIND_NAMES = {
+    'lm': 'linear model, fitted per vertex (run_vw_lm)',
+    'lmm': 'linear mixed model, fitted per vertex with lme4 (run_vw_lmm)',
+    'flmm': 'linear mixed model, solved in closed form (run_vw_fastlmm)',
+    'meta': 'meta-analysis across studies (run_vw_meta)',
+    'fed': 'linear mixed model, federated across sites (run_vw_fed_aggr)',
+}
+
+# The fit statistics only a model with random effects can report, so finding
+# one of them in `model_fit` says lme4 fitted this
+LMM_FIT_KEYS = ('Singular fits', 'ICC', 'Conditional R²', 'Marginal R²')
+
+
+def model_kind(summary):
+    """
+    Which run_vw_* function produced this, as (tag, description), or None.
+
+    Only three of the pipelines write a `model_type`, so this goes mostly by
+    the keys that one pipeline writes and no other does. The checks are
+    ordered, because the signals overlap: a federated run carries the same
+    closed-form machinery as run_vw_fastlmm(), and so describes the same
+    variance-ratio grid.
+
+    None where there is nothing to go on -- QDECR writes no summary at all,
+    and neither did verywise before 1.3.
+    """
+    summary = summary or {}
+    if not summary:
+        return None
+
+    def kind(tag):
+        return tag, MODEL_KIND_NAMES[tag]
+
+    # run_vw_meta() pools study estimates, so it describes no model of its own
+    if 'meta_method' in summary or 'n_studies' in summary:
+        return kind('meta')
+
+    # run_vw_fed_aggr() is the only pipeline that knows about sites
+    if 'n_sites' in summary or 'sites' in summary:
+        return kind('fed')
+
+    # run_vw_fastlmm() searches a grid of variance ratios, and is the only
+    # pipeline left that reports one
+    if ('lambda_search' in summary
+            or 'closed form' in str(summary.get('model_type') or '')):
+        return kind('flmm')
+
+    # run_vw_lmm() fits one lme4 model per vertex. `n_groups` counts the levels
+    # of each grouping factor here, but is a single number in the closed-form
+    # pipelines, so it is the shape that tells them apart -- with the fit
+    # summary as a second, independent signal.
+    fit = summary.get('model_fit') or {}
+    if (isinstance(summary.get('n_groups'), dict)
+            or any(key in fit for key in LMM_FIT_KEYS)):
+        return kind('lmm')
+
+    # Nothing random left to find, so this is a single-level model.
+    # `residual_df` is the giveaway for one written before `model_type` was.
+    if summary.get('model_type') == 'linear model' or 'residual_df' in summary:
+        return kind('lm')
+
+    return None
+
+
+def models_kind(summaries):
+    """
+    One kind for a whole model, from the first of its summaries that names one.
+
+    Every map of one model came out of the same call, so one speaks for all.
+    """
+    for summary in summaries.values():
+        kind = model_kind(summary)
+        if kind is not None:
+            return kind
+
+    return None
+
+
+def cluster_method(summaries):
+    """
+    The cluster-wise correction behind a model's counts, or None.
+
+    Taken from the first summary that names one: every map of one model was
+    corrected the same way.
+    """
+    for summary in summaries.values():
+        method, _results = summary_results(summary)
+        if method is not None:
+            return method
+
+    return None
+
+
 def terms_without_clusters(all_results, which_model, which_meas):
     """
     The terms that found nothing in either hemisphere, for one measure.
@@ -198,7 +363,9 @@ def terms_without_clusters(all_results, which_model, which_meas):
         if meas != which_meas:
             continue
 
-        for term, result in (summary.get('results') or {}).items():
+        _method, results = summary_results(summary)
+
+        for term, result in results.items():
             # A model run without cluster correction reports no count at all.
             # Reading that as a zero would grey out every one of its terms,
             # leaving nothing to select, so skip it instead.
@@ -343,36 +510,95 @@ def detect_terms(all_results, which_model, which_meas):
 # coefficients: nothing is thresholded, and 0 is a real value rather than a
 # vertex outside the cortex.
 
-FIT_MAP_KEY_RE = re.compile(r'^(?:aic|r2c|r2m|icc(?P<index>\d+))$')
-
+# Every fit statistic a run_vw_* function writes a map of, as
+# {file suffix: label}. Which of them exist says which function was run:
+#
+#   run_vw_lm()       r2, r2adj, sigma, aic
+#   run_vw_lmm()      singular, aic, r2c, r2m, and one ICC per grouping factor
+#   run_vw_fastlmm()  lambda, icc, sigma2, tau2, aic
+#
+# The labels are verywise's own, so a map and the summary row describing it are
+# named the same thing.
 FIT_MAP_LABELS = {'aic': 'AIC',
+                  # run_vw_lm(): a single-level linear model
+                  'r2': 'R²',
+                  'r2adj': 'Adjusted R²',
+                  'sigma': 'Residual SD',
+                  # run_vw_lmm(): fitted per vertex with lme4
                   'r2c': 'Conditional R²',
-                  'r2m': 'Marginal R²'}
+                  'r2m': 'Marginal R²',
+                  'singular': 'Singular fit',
+                  # run_vw_fastlmm(): one random intercept, in closed form
+                  'lambda': 'Variance ratio λ',
+                  'sigma2': 'Residual variance σ²',
+                  'tau2': 'Random intercept variance τ²',
+                  # The one ICC whose name does not vary, so it can be labelled
+                  # from here. The numbered ones go through ICC_KEY_RE below,
+                  # and are named after their grouping factor instead.
+                  'icc': 'ICC'}
+
+# ICC maps are the one family whose names are not fixed: run_vw_lmm() writes
+# icc1, icc2, ... one per grouping factor, run_vw_fastlmm() a single `icc` for
+# its only one.
+ICC_KEY_RE = re.compile(r'^icc(?P<index>\d+)?$')
+
+# The order the 'Model fit' group lists them in: the quantities that say how
+# much the model explains, then the ones that say what is left over, then AIC.
+FIT_MAP_ORDER = ('r2', 'r2adj', 'r2c', 'r2m', 'lambda', 'sigma', 'sigma2',
+                 'tau2', 'singular', 'aic')
 
 
 def is_fit_map(which_term):
     """Whether a term names a fit map rather than a model coefficient."""
-    return bool(FIT_MAP_KEY_RE.match(str(which_term)))
+    key = str(which_term)
+
+    return key in FIT_MAP_LABELS or bool(ICC_KEY_RE.match(key))
 
 
-def _icc_names(all_results, which_model, which_meas):
+def _icc_sort_key(stat):
+    """icc, icc1, icc2, ... in that order; everything else first."""
+    match = ICC_KEY_RE.match(stat)
+    if match is None:
+        return (0, 0)
+
+    return (1, int(match.group('index') or 0))
+
+
+def icc_factors(all_results, which_model, which_meas):
     """
-    What each ICC map is the ICC *of*, in file order.
+    What each ICC map is the ICC *of*, as {map key: grouping factor}.
 
     icc1, icc2, ... follow the order the formula lists the grouping factors,
-    which is the order the summary reports them in -- confirmed by their
-    per-vertex medians matching the summary's. Without a summary they stay
+    which is the order the summary's own ICC block reports them in -- confirmed
+    by their per-vertex medians matching the summary's. run_vw_fastlmm() has
+    only one, which the summary names outright.
+
+    Only the maps whose factor is known appear here, so a model with no summary
+    (QDECR, or verywise before 1.3) yields nothing and its ICC maps stay
     numbered.
     """
     for (meas, _hemi), summary in model_summaries(all_results, which_model).items():
         if meas != which_meas:
             continue
 
-        icc = (summary.get('model_fit') or {}).get('ICC') or {}
-        if icc:
-            return list(icc)
+        fit = summary.get('model_fit') or {}
 
-    return []
+        # run_vw_lmm(): {'ICC': {'idc': {min, median, max}, 'site': {...}}}.
+        # Each value is checked for being a summary of its own, so that a
+        # single ICC reported as {min, median, max} -- which is how
+        # run_vw_fastlmm() writes its one -- cannot read as three grouping
+        # factors named min, median and max.
+        names = [name for name, stats in (fit.get('ICC') or {}).items()
+                 if isinstance(stats, dict) and 'median' in stats]
+        if names:
+            return {f'icc{i}': name for i, name in enumerate(names, start=1)}
+
+        # run_vw_fastlmm() names its single grouping factor in the summary head
+        intercept = summary.get('random_intercept')
+        if intercept:
+            return {'icc': str(intercept)}
+
+    return {}
 
 
 def detect_fit_maps(all_results, which_model, which_meas):
@@ -385,7 +611,6 @@ def detect_fit_maps(all_results, which_model, which_meas):
     if all_results['results_format'] != 'verywise':
         return {}, {}
 
-    mdir = model_dir(all_results, which_model, which_meas)
     present = set()
 
     for hemi in HEMIS:
@@ -402,20 +627,22 @@ def detect_fit_maps(all_results, which_model, which_meas):
             if is_fit_map(stat):
                 present.add(stat)
 
-    names = _icc_names(all_results, which_model, which_meas)
+    factors = icc_factors(all_results, which_model, which_meas)
 
     random_effects = {}
-    for stat in sorted(present, key=lambda k: int(k[3:]) if k.startswith('icc') else 0):
-        if not stat.startswith('icc'):
+    for stat in sorted(present, key=_icc_sort_key):
+        match = ICC_KEY_RE.match(stat)
+        if match is None:
             continue
 
         # Just the grouping factor: the group these sit under already says
-        # they are ICCs. Where no summary names them, the number stands in.
-        index = int(stat[3:])
-        random_effects[stat] = (names[index - 1] if index <= len(names)
-                                else str(index))
+        # they are ICCs. Where no summary names it, the map's own number
+        # stands in -- and a lone unnumbered ICC has nothing to stand in for.
+        random_effects[stat] = (factors.get(stat)
+                                or match.group('index')
+                                or 'ICC')
 
-    model_fit = {stat: FIT_MAP_LABELS[stat] for stat in ('r2c', 'r2m', 'aic')
+    model_fit = {stat: FIT_MAP_LABELS[stat] for stat in FIT_MAP_ORDER
                  if stat in present}
 
     return random_effects, model_fit
@@ -438,12 +665,62 @@ def term_groups(all_results, which_model, which_meas):
     return groups
 
 
-# What a beta map can be thresholded by, and the file each one needs. Models
-# run without cluster correction have no 'ocn' map but may carry p or FDR
-# maps instead; 'all' needs nothing beyond the coefficients.
-MASK_FILES = {'cws': 'cache.th30.abs.sig.ocn.mgh',
-              'p': 'p.mgh',
-              'fdr': 'fdr.mgh'}
+# The cluster-wise corrections verywise can apply, as {method: the pattern its
+# cluster map is named by}, in verywise's own canonical order.
+#
+# A cluster map carries the method that made it ('cache' for Monte Carlo, 'grf'
+# for random field theory, 'tfce' for threshold-free cluster enhancement) and,
+# for the first two, the threshold it was built at -- so these are patterns
+# rather than names pinned to 'cache.th30.abs', which is only what the defaults
+# happen to produce.
+#
+# One run can write several of these side by side, which is why each is kept
+# separate: a vertex significant under Monte Carlo need not be under random
+# field theory, so the app offers the choice instead of picking one.
+CLUSTER_MAP_PATTERNS = {'mcz': 'cache.th*.sig.ocn.mgh',
+                        'rft': 'grf.th*.sig.ocn.mgh',
+                        'tfce': 'tfce.sig.ocn.mgh'}
+
+
+def cluster_source(method):
+    """The mask source naming one cluster-wise correction: 'mcz' -> 'cws_mcz'."""
+    return f'cws_{method}'
+
+
+def is_cluster_source(mask_source):
+    """Whether a mask source is a cluster map, whichever correction made it."""
+    return bool(mask_source) and str(mask_source).startswith('cws')
+
+
+def cluster_source_method(mask_source):
+    """
+    Which correction a cluster mask source names: 'cws_mcz' -> 'mcz'.
+
+    None for the bare 'cws', which stands for whichever the model happens to
+    have, and for anything that is not a cluster map at all.
+    """
+    if not is_cluster_source(mask_source):
+        return None
+
+    _cws, _sep, method = str(mask_source).partition('_')
+
+    return method or None
+
+
+# What a beta map can be thresholded by, and the files each one needs: glob
+# patterns, matched against the model's own directory and tried in order.
+#
+# Models run without cluster correction have no cluster map at all but may
+# carry p or FDR maps instead; 'all' needs nothing beyond the coefficients.
+MASK_PATTERNS = {
+    # Whichever cluster map the model has, for the callers that only need
+    # clusters and do not mind which correction produced them
+    'cws': tuple(CLUSTER_MAP_PATTERNS.values()),
+    **{cluster_source(method): (pattern,)
+       for method, pattern in CLUSTER_MAP_PATTERNS.items()},
+    'p': ('p.mgh',),
+    'fdr': ('fdr.mgh',),
+}
 
 
 def _stem(all_results, which_meas, which_term, hemi):
@@ -454,13 +731,33 @@ def _stem(all_results, which_meas, which_term, hemi):
     return f'{hemi[0]}h.{which_meas}.stack{which_term}'
 
 
+def _mask_path(mdir, stem, mask_source):
+    """
+    The file backing one threshold for one stack, or None if there is none.
+
+    The patterns are tried in order, so 'cws' -- which stands for any cluster
+    map -- resolves to the same correction `summary_results` describes.
+    """
+    for pattern in MASK_PATTERNS[mask_source]:
+        # The directory and the stem are escaped, the pattern is not: a results
+        # folder or a measure is free to contain a glob character, and only the
+        # pattern is meant to be read as one
+        found = sorted(glob.glob(os.path.join(glob.escape(mdir),
+                                              f'{glob.escape(stem)}.{pattern}')))
+        if found:
+            return found[0]
+
+    return None
+
+
 def result_paths(all_results, which_model, which_term, which_meas, hemi,
                  mask_source='cws'):
     """
     Return the (mask map, coefficient map) paths for one hemisphere.
 
-    The mask map is whichever file backs `mask_source`, and None where the
-    betas are shown unthresholded.
+    The mask map is whichever file backs `mask_source`, None where the betas
+    are shown unthresholded, and also None where `mask_source` asks for a map
+    this model never wrote.
     """
     mdir = model_dir(all_results, which_model, which_meas, hemi=hemi)
 
@@ -476,7 +773,7 @@ def result_paths(all_results, which_model, which_term, which_meas, hemi,
     if mask_source is None:
         return None, coef_path
 
-    return os.path.join(mdir, f'{stem}.{MASK_FILES[mask_source]}'), coef_path
+    return _mask_path(mdir, stem, mask_source), coef_path
 
 
 def available_masks(all_results, which_model, which_meas):
@@ -484,10 +781,11 @@ def available_masks(all_results, which_model, which_meas):
     Which thresholds this model can actually offer, as a set.
 
     Read from the files on disk rather than from the summary: it is the
-    presence of a map that decides whether an option can be drawn. 'all' is
-    always possible, so it is not listed.
+    presence of a map that decides whether an option can be drawn. Where a run
+    applied more than one cluster-wise correction, every one of them is listed,
+    so each can be offered in its own right. 'all' is always possible, so it is
+    not listed.
     """
-    mdir = model_dir(all_results, which_model, which_meas)
     present = set()
 
     for hemi in HEMIS:
@@ -496,8 +794,9 @@ def available_masks(all_results, which_model, which_meas):
             continue
 
         names = os.listdir(hemi_dir)
-        for source, suffix in MASK_FILES.items():
-            if any(name.endswith(f'.{suffix}') for name in names):
+        for source, patterns in MASK_PATTERNS.items():
+            if any(fnmatch.fnmatchcase(name, f'*.{pattern}')
+                   for pattern in patterns for name in names):
                 present.add(source)
 
     return present
@@ -580,11 +879,12 @@ def extract_results(all_results, which_model, which_term, which_meas,
     """
     Read the maps for one model/term/measure.
 
-    `mask_source` says what decides which vertices are shown: 'cws' the
-    cluster map (the only option for cluster-corrected models), 'p' or 'fdr' a
-    p-value map thresholded at `alpha`, or None every vertex that was fitted.
+    `mask_source` says what decides which vertices are shown: a cluster map
+    ('cws_mcz', 'cws_rft', 'cws_tfce', or 'cws' for whichever the model has),
+    'p' or 'fdr' a p-value map thresholded at `alpha`, or None every vertex
+    that was fitted.
 
-    Only 'cws' yields clusters; the others leave them empty, because a
+    Only a cluster map yields clusters; the others leave them empty, because a
     thresholded map has no cluster identity to speak of.
     """
     betas, mask, clusters, n_clusters = {}, {}, {}, {}
@@ -601,8 +901,11 @@ def extract_results(all_results, which_model, which_term, which_meas,
             all_results, which_model, which_term, which_meas, hemi,
             mask_source=mask_source)
 
+        # A mask was asked for but no file backs it: either the map is missing
+        # or this model never wrote one, and both leave nothing to draw
         if not os.path.exists(coef_path) or (
-                mask_path is not None and not os.path.exists(mask_path)):
+                mask_source is not None
+                and (mask_path is None or not os.path.exists(mask_path))):
             missing_hemis.append(hemi)
             continue
 
@@ -621,7 +924,7 @@ def extract_results(all_results, which_model, which_term, which_meas,
 
         betas[hemi] = beta
 
-        if mask_source == 'cws':
+        if is_cluster_source(mask_source):
             sign_clusters = _load_mgh(mask_path, dtype=np.int32)
 
             mask[hemi] = sign_clusters > 0

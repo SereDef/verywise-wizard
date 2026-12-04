@@ -101,10 +101,12 @@ def update_compare(input: Inputs, output: Outputs, session: Session,
     @render.ui
     def compare_mode_ui():
         # Overlap needs clusters on both sides, which rules out fit maps and
-        # models that were never cluster corrected
+        # models that were never cluster corrected. Any correction will do:
+        # `_read` takes whichever cluster map each model has.
         overlap_ok = all(
             not is_fit_map(term)
-            and 'clusters' in available_displays(all_results(), model, meas)
+            and styles.CLUSTER_OUTPUTS & available_displays(
+                all_results(), model, meas)
             for model, term, meas in (selection_a(), selection_b()))
 
         return mark_unselectable(
